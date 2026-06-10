@@ -1,0 +1,4 @@
+# Hermetic action sandbox flags, materialized by the nix dev shell from
+# bazel.nix. Outside the dev shell the file doesn't exist and the import is
+# silently skipped.
+try-import %workspace%/.bazelrc.sandbox

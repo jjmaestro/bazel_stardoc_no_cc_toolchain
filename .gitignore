@@ -1,5 +1,6 @@
 /bazel-*
 MODULE.bazel.lock
+.bazelrc.sandbox
 .bazelrc.user
 .cache
 .direnv

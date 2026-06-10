@@ -25,3 +25,8 @@ common --host_per_file_copt=external/.*protobuf.*@--PROTOBUF_WAS_NOT_SUPPOSED_TO
 # their optional native launcher; the stub satisfies analysis and nothing ever
 # compiles C++.)
 common --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1
+
+# Hermetic action sandbox flags, materialized by the nix dev shell from
+# ../bazel.nix. Outside the dev shell the file doesn't exist and the import
+# is silently skipped.
+try-import %workspace%/.bazelrc.sandbox

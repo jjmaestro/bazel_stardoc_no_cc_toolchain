@@ -1,7 +1,7 @@
 { pkgs }:
 let
-  # Bazel's test runner and build actions need these tools on PATH:
-  # test-setup.sh needs sed/find, and the docs diff test needs diff/sed/awk.
+  # Tools for repository rules, `bazel run` scripts and (on darwin) build and
+  # test actions.
   # NOTE: deliberately NO C/C++ compiler here: this repo demonstrates that
   # rendering the docs doesn't need a CC toolchain.
   bazelDeps = with pkgs; [
@@ -14,6 +14,106 @@ let
     gnused
   ];
   bazelPath = pkgs.lib.makeBinPath bazelDeps;
+
+  # A self-contained POSIX toolbox for the hermetic action sandbox: a static
+  # busybox provides the POSIX tools and a static bash the shell that Bazel's
+  # generated launchers (java_binary stubs) and test-setup.sh need. Real
+  # copies, with only intra-directory symlinks, so using it requires no
+  # /nix/store visibility.
+  hermeticTools = pkgs.runCommand "hermetic-tools" { } ''
+    mkdir -p $out/bin
+    cp ${pkgs.pkgsStatic.busybox}/bin/busybox $out/bin/busybox
+    for applet in ${pkgs.pkgsStatic.busybox}/bin/*; do
+      name="$(basename "$applet")"
+      [ "$name" = "busybox" ] || ln -s busybox "$out/bin/$name"
+    done
+    cp ${pkgs.pkgsStatic.bash}/bin/bash $out/bin/bash
+  '';
+
+  # The EXACT runtime libraries the *prebuilt downloaded* binaries (remote
+  # JDK, protoc, singlejar, ...) need: generic Linux builds expecting the
+  # glibc dynamic loader plus a handful of glibc sonames and zlib. The static
+  # busybox/bash toolbox needs none of these. Curated file by file so the
+  # sandbox exposes nothing more; anything undeclared fails loudly with
+  # "error while loading shared libraries".
+  hermeticLibs = pkgs.runCommand "hermetic-libs" { } ''
+    mkdir -p $out
+    # the dynamic loader (name differs per arch: ld-linux-x86-64, ld-linux-aarch64)
+    cp -L ${pkgs.glibc}/lib/ld-linux*.so* $out/
+    for lib in \
+      libc.so.6 \
+      libm.so.6 \
+      libdl.so.2 \
+      libpthread.so.0 \
+      librt.so.1 \
+    ; do
+      cp -L ${pkgs.glibc}/lib/"$lib" "$out/$lib"
+    done
+    # the JVM dlopens libgcc_s at runtime (stack unwinding)
+    cp -L ${pkgs.libgcc}/lib/libgcc_s.so.1 $out/libgcc_s.so.1
+    cp -L ${pkgs.zlib}/lib/libz.so.1 $out/libz.so.1
+  '';
+
+  # 100% hermetic action sandbox (Linux): every action runs in an EMPTY root
+  # that contains only
+  #   - its declared inputs (hardlinked in by the sandbox),
+  #   - the static POSIX toolbox at /bin and /usr/bin,
+  #   - the curated runtime libs at /lib, /lib64 and glibc's store path,
+  #   - a /proc bind,
+  # with no network. Nothing else from the host (no /usr, no /nix/store, no
+  # $HOME) is visible, so undeclared host dependencies fail loudly.
+  hermeticRc = ''
+    # Every action runs in an empty root: only declared inputs (hardlinked
+    # in by the sandbox) plus the mounts below are visible, and there is no
+    # network. Undeclared host dependencies fail loudly.
+    build --experimental_use_hermetic_linux_sandbox
+    # no persistent workers / local fallback running outside the sandbox
+    build --spawn_strategy=linux-sandbox
+    build --sandbox_default_allow_network=false
+
+    # static busybox + bash toolbox; needs no runtime libraries at all
+    build --sandbox_add_mount_pair=${hermeticTools}/bin:/bin
+    build --sandbox_add_mount_pair=${hermeticTools}/bin:/usr/bin
+    build --shell_executable=/bin/bash
+    build --action_env=PATH=/bin:/usr/bin
+    build --host_action_env=PATH=/bin:/usr/bin
+    build --test_env=PATH=/bin:/usr/bin
+
+    # hermetic mode skips Bazel's usual fresh-/proc mount, but glibc resolves
+    # the $ORIGIN rpath of the main executable via /proc/self/exe (the remote
+    # JDK's javac finds its own libjli.so that way), and the JVM reads
+    # /proc/cpuinfo & co for its ergonomics.
+    build --sandbox_add_mount_pair=/proc
+
+    # the exact runtime libs of the *prebuilt downloaded* binaries (remote
+    # JDK, protoc, singlejar, ...); see hermeticLibs in bazel.nix
+    build --sandbox_add_mount_pair=${hermeticLibs}:/lib
+    build --sandbox_add_mount_pair=${hermeticLibs}:/lib64
+    # nix's glibc loader is patched to ignore /lib*, /etc/ld.so.cache etc.;
+    # its only trusted library dir is its own store path, so expose the libs
+    # there too for the prebuilt binaries' NEEDED lookups (e.g. the JDK's
+    # libz.so.1).
+    build --sandbox_add_mount_pair=${hermeticLibs}:${pkgs.glibc}/lib
+  '';
+
+  # darwin has no linux-sandbox: just pin a known PATH for actions.
+  # --host_action_env is needed in addition to --action_env: actions that run
+  # in the exec configuration ("[for tool]") don't inherit --action_env.
+  portableRc = ''
+    build --action_env=PATH=${bazelPath}
+    build --host_action_env=PATH=${bazelPath}
+    build --test_env=PATH=${bazelPath}
+  '';
+
+  # Materialized as the (gitignored) .bazelrc.sandbox of each workspace by
+  # the dev shell hook and pulled in by the workspaces' .bazelrc via
+  # `try-import`: inspectable on disk and with --announce_rc, and
+  # overridable on the command line.
+  bazelrcSandbox = pkgs.writeText "bazelrc.sandbox" ''
+    # -- GENERATED by the nix dev shell from bazel.nix & gitignored; DO NOT EDIT --
+
+    ${if pkgs.stdenv.isLinux then hermeticRc else portableRc}
+  '';
 
   # On NixOS run bazelisk inside an FHS environment so that the tool launchers
   # Bazel generates can find bash (e.g. java_binary's `#!/usr/bin/env bash`
@@ -34,30 +134,13 @@ let
     else
       pkgs.bazelisk;
 
-  # --host_action_env is needed in addition to --action_env: actions that run
-  # in the exec configuration ("[for tool]") don't inherit --action_env.
   bazel = pkgs.writeShellScriptBin "bazel" ''
     # The Bazel server outlives the (ephemeral) nix-shell TMPDIR it was
     # started with, and linux-sandbox fails to bind-mount a deleted TMPDIR.
     # Pin a stable one.
     export TMPDIR=/tmp
 
-    case "''${1:-}" in
-      test)
-        exec ${bazelisk}/bin/bazelisk "$@" \
-          --action_env=PATH="${bazelPath}" \
-          --host_action_env=PATH="${bazelPath}" \
-          --test_env=PATH="${bazelPath}"
-        ;;
-      build|run)
-        exec ${bazelisk}/bin/bazelisk "$@" \
-          --action_env=PATH="${bazelPath}" \
-          --host_action_env=PATH="${bazelPath}"
-        ;;
-      *)
-        exec ${bazelisk}/bin/bazelisk "$@"
-        ;;
-    esac
+    exec ${bazelisk}/bin/bazelisk "$@"
   '';
 in
 {
@@ -70,4 +153,6 @@ in
   env = {
     BAZEL_SH = "${pkgs.bash}/bin/bash";
   };
+
+  inherit bazelrcSandbox;
 }

@@ -31,6 +31,13 @@
 
             shellHook = ''
               export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+
+              # Materialize the sandbox flags where the workspaces' .bazelrc
+              # try-import them; see bazel.nix.
+              repo_root="$(git rev-parse --show-toplevel 2>/dev/null || echo "$PWD")"
+              install -m 0644 ${build.bazelrcSandbox} "$repo_root/.bazelrc.sandbox"
+              install -m 0644 ${build.bazelrcSandbox} "$repo_root/docs/.bazelrc.sandbox"
+
               prek install --prepare-hooks --quiet
             '';
           };

@@ -53,6 +53,33 @@ toolchain autodetection (the nix dev shell doesn't contain one anyway).
 registers an empty, compiler-less CC toolchain: see
 [`docs/toolchains/BUILD.bazel`].
 
+## 100% hermetic action sandbox
+
+On Linux, the nix dev shell materializes Bazel's strictest sandbox settings
+into a gitignored `.bazelrc.sandbox` in each workspace (generated from
+[`bazel.nix`] and pulled in by the workspaces' `.bazelrc` via `try-import`,
+so it's easy to inspect and to override): with
+`--experimental_use_hermetic_linux_sandbox` each action runs in an **empty
+root** that contains only:
+
+- the action's declared inputs (hardlinked in by the sandbox);
+- a **static busybox + bash** toolbox mounted at `/bin` and `/usr/bin`;
+- a curated, file-by-file set of runtime libraries (glibc's loader and a few
+  of its sonames, `libz`, `libgcc_s`) for the *prebuilt downloaded* binaries:
+  the remote JDK and the precompiled `protoc`. The static toolbox itself
+  needs none of them;
+- a read-only `/proc` bind: glibc resolves the JDK's `$ORIGIN` rpath via
+  `/proc/self/exe`, and the JVM reads `/proc/cpuinfo` & co.
+
+`--spawn_strategy=linux-sandbox` keeps persistent workers and local fallback
+from running actions outside the sandbox, and
+`--sandbox_default_allow_network=false` cuts off network access inside
+actions. No `/usr`, no `/nix/store`, no `$HOME`: an undeclared host
+dependency fails loudly instead of silently leaking into the build.
+
+(On macOS there is no `linux-sandbox`; the generated `.bazelrc.sandbox` just
+pins a known `PATH` for actions.)
+
 ## How it works (and why no CC toolchain)
 
 Stardoc has two halves:
@@ -79,6 +106,7 @@ no-CC setup and self-host it (e.g. `http_jar` from your own release). This
 module deliberately takes the simpler from-source path so there's nothing to
 vendor or re-host.
 
+[`bazel.nix`]: bazel.nix
 [`docs/.bazelrc`]: docs/.bazelrc
 [`docs/BUILD.bazel`]: docs/BUILD.bazel
 [`docs/MODULE.bazel`]: docs/MODULE.bazel
