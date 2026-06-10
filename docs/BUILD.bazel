@@ -1,0 +1,12 @@
+load("@aspect_bazel_lib//lib:docs.bzl", "stardoc_with_diff_test", "update_docs")
+
+# Renders sample.bzl to Markdown. Stardoc's renderer is built from source, but
+# with NO CC toolchain: see MODULE.bazel (toolchains_protoc + the protobuf pin)
+# and .bazelrc (--incompatible_enable_proto_toolchain_resolution).
+# See ../README.md.
+stardoc_with_diff_test(
+    name = "sample",
+    bzl_library_target = "@bazel_stardoc_no_cc_toolchain//sample:sample",
+)
+
+update_docs(name = "update")
